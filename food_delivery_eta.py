@@ -30,22 +30,26 @@ RANDOM_STATE = 42
 np.random.seed(RANDOM_STATE)
 sns.set_theme(style="whitegrid")
 
-
+# PATH SETUP
+# Define the base directory as the folder where this script lives.
+# If a command-line argument is provided, use it as the dataset path;
+# otherwise fall back to the hardcoded default dataset on the Desktop.
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_DATA = r"/Users/deepanshiruhil/Desktop/Zomato_ETA/Zomato Dataset.csv"
 DATA_PATH = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(DEFAULT_DATA)
 
+# Create output subdirectories for figures, models, and general outputs.
 OUT_DIR = BASE_DIR / "outputs"
 FIG_DIR = OUT_DIR / "figures"
 MODEL_DIR = OUT_DIR / "models"
 for d in (OUT_DIR, FIG_DIR, MODEL_DIR):
     d.mkdir(parents=True, exist_ok=True)
 
+# The column im trying to predict (delivery time in minutes).
 TARGET = "Time_taken (min)"
 
+# A global list that accumulates log strings so i can write a full run log later.
 REPORT = []
-
-
 def log(msg=""):
     """Print to console and capture into the report."""
     print(msg)
@@ -53,6 +57,7 @@ def log(msg=""):
 
 
 def savefig(fig, name):
+    """Save a matplotlib figure to the figures/ folder and close it."""
     path = FIG_DIR / name
     fig.savefig(path, dpi=110, bbox_inches="tight")
     plt.close(fig)
@@ -87,20 +92,28 @@ def time_of_day_bucket(hour):
         return "Evening"
     return "Night"
 
+# =========================================================================
+# PHASE 1  -  DATA LOADING & EXPLORATION
+# =========================================================================
 def phase1_load_and_explore():
+    """Load the raw CSV, print basic stats, and generate initial EDA plots."""
     log("=" * 78)
     log("PHASE 1  -  DATA LOADING & EXPLORATION")
     log("=" * 78)
 
+    # Abort early if the dataset file does not exist.
     if not DATA_PATH.exists():
         raise FileNotFoundError(f"Dataset not found at: {DATA_PATH}")
 
+    # Read the CSV into a pandas DataFrame.
     df = pd.read_csv(DATA_PATH)
     log(f"Loaded dataset: {DATA_PATH}")
     log(f"Dimensions        : {df.shape[0]:,} rows x {df.shape[1]} columns")
     log(f"Duplicate rows    : {df.duplicated().sum():,}")
 
+
     # Missing-value report
+    # Count missing values per column and list only those with >0 missing.
     miss = df.isna().sum()
     miss = miss[miss > 0].sort_values(ascending=False)
     log("\nMissing values per column:")
@@ -110,24 +123,32 @@ def phase1_load_and_explore():
         for col, n in miss.items():
             log(f"   {col:<28} {n:>6,}  ({n / len(df) * 100:4.1f}%)")
 
-    # Column typing
+    # ---------------------------------------------------------------------
+    # Column typing overview
+    # ---------------------------------------------------------------------
+    # Separate columns into numeric vs non-numeric (text/categorical).
     numeric_cols = df.select_dtypes(include=["number"]).columns.tolist()
     log(f"\nNumeric columns ({len(numeric_cols)}): {numeric_cols}")
     text_cols = [c for c in df.columns if c not in numeric_cols]
     log(f"Text/categorical columns ({len(text_cols)}): {text_cols}")
 
-    # Target summary
+    # ---------------------------------------------------------------------
+    # Target summary & distribution plot
+    # ---------------------------------------------------------------------
     log(f"\nTarget '{TARGET}' summary:")
     log(df[TARGET].describe().round(2).to_string())
 
-    # Target distribution
+    # Plot a histogram + KDE of the target variable (delivery time).
     fig, ax = plt.subplots(figsize=(8, 5))
     sns.histplot(df[TARGET], bins=40, kde=True, color="#2a9d8f", ax=ax)
     ax.set_title("Distribution of Delivery Time (Target)")
     ax.set_xlabel("Time taken (min)")
     savefig(fig, "eda_target_distribution.png")
 
-    # Categorical distributions
+    # ---------------------------------------------------------------------
+    # Categorical feature distributions
+    # ---------------------------------------------------------------------
+    # Plot countplots for key categorical columns in a 2x3 grid.
     cat_for_eda = ["Weather_conditions", "Road_traffic_density", "Type_of_order",
                    "Type_of_vehicle", "Festival", "City"]
     fig, axes = plt.subplots(2, 3, figsize=(16, 9))
@@ -142,6 +163,9 @@ def phase1_load_and_explore():
 
     return df
 
+# =========================================================================
+# PHASE 2  -  FEATURE ENGINEERING (row-wise, leak-free)
+# =========================================================================
 def phase2_feature_engineering(df):
     """
     Only ROW-WISE, leakage-free transformations happen here (each row is
@@ -163,8 +187,10 @@ def phase2_feature_engineering(df):
     # Ratings live on a 1-5 scale; the data contains a stray 6.0 -> clip.
     df["Delivery_person_Ratings"] = df["Delivery_person_Ratings"].clip(1, 5)
 
-    # India lies entirely in the +lat/+lon hemisphere, but the data contains
-    # sign-flipped and near-zero (placeholder) coordinates. abs() undoes the
+    # ---------------------------------------------------------------------
+    # Distance calculation (haversine)
+    # ---------------------------------------------------------------------
+    # India lies entirely in the +lat/+lon hemisphere, but the data contains sign-flipped and near-zero (placeholder) coordinates. abs() undoes the
     # sign errors; a fixed 30 km cap tames the remaining placeholder garbage.
     lat_r = df["Restaurant_latitude"].abs()
     lon_r = df["Restaurant_longitude"].abs()
@@ -173,7 +199,10 @@ def phase2_feature_engineering(df):
     dist = haversine_km(lat_r, lon_r, lat_d, lon_d)
     df["distance_km"] = dist.clip(0, 30).round(3)
 
-    # --- Time-of-day features ------------------------------------------------
+    # ---------------------------------------------------------------------
+    # Time-of-day features
+    # ---------------------------------------------------------------------
+    # Parse order and pickup times from HH:MM strings.
     t_order = parse_hhmm(df["Time_Orderd"])
     t_pick = parse_hhmm(df["Time_Order_picked"])
 
@@ -196,7 +225,10 @@ def phase2_feature_engineering(df):
     # Rush-hour category (coarse part of day).
     df["time_of_day"] = hour.apply(time_of_day_bucket)
 
+    # ---------------------------------------------------------------------
     # Calendar features
+    # ---------------------------------------------------------------------
+    # Parse order date and derive day-of-week and weekend flag.
     order_date = pd.to_datetime(df["Order_Date"], format="%d-%m-%Y", errors="coerce")
     dow = order_date.dt.dayofweek           # 0 = Monday
     df["order_day_of_week"] = dow
@@ -207,6 +239,10 @@ def phase2_feature_engineering(df):
     log(f"distance_km summary : {df['distance_km'].describe()[['mean','min','max']].round(2).to_dict()}")
     log(f"prep_time_min NaN   : {df['prep_time_min'].isna().sum():,} (imputed later, on TRAIN only)")
 
+    # ---------------------------------------------------------------------
+    # Drop redundant / identifier columns
+    # ---------------------------------------------------------------------
+    # Remove raw identifiers and columns that have been replaced by engineered features.
     drop_cols = [
         "ID", "Delivery_person_ID",                       # identifiers (no signal, memorisation risk)
         "Restaurant_latitude", "Restaurant_longitude",    # replaced by distance_km
@@ -223,10 +259,16 @@ def phase2_feature_engineering(df):
 
     return df
 
+# =========================================================================
+# EDA - NUMERIC FEATURES
+# =========================================================================
 def eda_numeric(df, numeric_features):
+    """Generate correlation heatmap and boxplots for numeric features."""
     num_cols = numeric_features + [TARGET]
 
+    # ---------------------------------------------------------------------
     # Correlation heatmap
+    # ---------------------------------------------------------------------
     corr = df[num_cols].corr(numeric_only=True)
     fig, ax = plt.subplots(figsize=(11, 9))
     sns.heatmap(corr, annot=True, fmt=".2f", cmap="coolwarm", center=0,
@@ -234,12 +276,16 @@ def eda_numeric(df, numeric_features):
     ax.set_title("Correlation Heatmap (numeric features + target)")
     savefig(fig, "eda_correlation_heatmap.png")
 
+    # Print the strongest correlations with the target.
     log("\nTop correlations with target:")
     tcorr = corr[TARGET].drop(TARGET).sort_values(key=np.abs, ascending=False)
     for feat, v in tcorr.items():
         log(f"   {feat:<22} {v:+.3f}")
 
+    # ---------------------------------------------------------------------
     # Boxplots for numeric attributes
+    # ---------------------------------------------------------------------
+    # Skip binary columns (nunique <= 2) since boxplots are uninformative for them.
     plot_cols = [c for c in numeric_features if df[c].nunique() > 2]
     n = len(plot_cols)
     ncol = 3
@@ -255,7 +301,11 @@ def eda_numeric(df, numeric_features):
     fig.tight_layout()
     savefig(fig, "eda_boxplots.png")
 
+# =========================================================================
+# EVALUATION HELPER
+# =========================================================================
 def evaluate(name, y_true, y_pred):
+    """Compute MAE, RMSE, and R2 for a given model's predictions."""
     return {
         "Model": name,
         "MAE": mean_absolute_error(y_true, y_pred),
@@ -263,11 +313,18 @@ def evaluate(name, y_true, y_pred):
         "R2": r2_score(y_true, y_pred),
     }
 
-
+# =========================================================================
+# MAIN PIPELINE
+# =========================================================================
 def main():
+    # Phase 1: Load raw data and run initial EDA.
     df_raw = phase1_load_and_explore()
+    # Phase 2: Clean and engineer features (row-wise only, no leakage).
     df = phase2_feature_engineering(df_raw)
 
+    # ---------------------------------------------------------------------
+    # Define feature lists
+    # ---------------------------------------------------------------------
     numeric_features = [
         "Delivery_person_Age", "Delivery_person_Ratings", "Vehicle_condition",
         "multiple_deliveries", "distance_km", "prep_time_min",
@@ -278,15 +335,20 @@ def main():
         "Weather_conditions", "Road_traffic_density", "Type_of_order",
         "Type_of_vehicle", "Festival", "City", "time_of_day",
     ]
+    # Filter to columns that actually exist (defensive, in case some are missing).
     numeric_features = [c for c in numeric_features if c in df.columns]
     categorical_features = [c for c in categorical_features if c in df.columns]
 
+    # Generate numeric EDA plots (correlation + boxplots).
     eda_numeric(df, numeric_features)
 
+    # Separate features (X) and target (y).
     X = df[numeric_features + categorical_features]
     y = df[TARGET].astype(float)
 
-
+    # ---------------------------------------------------------------------
+    # PHASE 3  -  TRAIN / TEST SPLIT (80 / 20)
+    # ---------------------------------------------------------------------
     log("\n" + "=" * 78)
     log("PHASE 3  -  TRAIN / TEST SPLIT (80 / 20)")
     log("=" * 78)
@@ -296,11 +358,17 @@ def main():
     log(f"Train: {X_train.shape[0]:,} rows   Test: {X_test.shape[0]:,} rows")
     log("All imputation / encoding / scaling below is FIT ON TRAIN ONLY  ->  no leakage.")
     
+    # ---------------------------------------------------------------------
+    # Preprocessing pipelines (fit on train, transform both)
+    # ---------------------------------------------------------------------
+    # Numeric pipeline: fill missing values with the mean of the training set.
     numeric_pre = Pipeline(steps=[("imputer", SimpleImputer(strategy="mean"))])
+    # Categorical pipeline: fill missing with mode, then one-hot encode.
     categorical_pre = Pipeline(steps=[
         ("imputer", SimpleImputer(strategy="most_frequent")),
         ("onehot", OneHotEncoder(handle_unknown="ignore", sparse_output=False)),
     ])
+    # Combine both pipelines into a single ColumnTransformer.
     preprocessor = ColumnTransformer(transformers=[
         ("num", numeric_pre, numeric_features),
         ("cat", categorical_pre, categorical_features),
@@ -318,7 +386,9 @@ def main():
     X_train_scaled = scaler.fit_transform(X_train_proc)
     X_test_scaled = scaler.transform(X_test_proc)
 
-
+    # ---------------------------------------------------------------------
+    # PHASE 4  -  MODEL TRAINING
+    # ---------------------------------------------------------------------
     log("\n" + "=" * 78)
     log("PHASE 4  -  MODEL TRAINING")
     log("=" * 78)
@@ -344,6 +414,7 @@ def main():
         "min_samples_split": [2, 5, 10],
         "max_features": ["sqrt", 0.5],
     }
+    # RandomizedSearchCV searches a random subset of the hyperparameter grid.
     search = RandomizedSearchCV(
         estimator=RandomForestRegressor(random_state=RANDOM_STATE, n_jobs=1),
         param_distributions=param_dist,
@@ -359,6 +430,7 @@ def main():
     log(f"     Best params      : {best_params}")
     log(f"     Best CV RMSE     : {-search.best_score_:.3f} min")
 
+    # Retrain the final tuned model using the best hyperparameters found.
     rf_tuned = RandomForestRegressor(
         random_state=RANDOM_STATE, n_jobs=-1, **best_params
     )
@@ -372,6 +444,7 @@ def main():
     log("PHASE 5  -  MODEL EVALUATION")
     log("=" * 78)
 
+    # Evaluate all three models on both train and test sets.
     results = []
     for name, model, Xtr, Xte in [
         ("Linear Regression", lr, X_train_scaled, X_test_scaled),
@@ -398,6 +471,7 @@ def main():
     log("\nModel comparison (TEST set):")
     log(comparison.round(3).to_string(index=False))
 
+    # Show train vs test gap to explicitly check for overfitting.
     log("\nOverfitting check (Train vs Test R^2  ->  smaller gap = better generalisation):")
     log(res_df[["Model", "Train_R2", "Test_R2", "R2_gap"]].round(3).to_string(index=False))
 
@@ -422,7 +496,7 @@ def main():
     log("PHASE 6  -  VISUALISATIONS")
     log("=" * 78)
 
-    # Actual vs Predicted (LR and RF side by side)
+    # Actual vs Predicted scatter plots (LR and RF side by side)
     fig, axes = plt.subplots(1, 2, figsize=(15, 6))
     lims = [y_test.min(), y_test.max()]
     for ax, yp, title in [(axes[0], y_pred_lr, "Linear Regression"),
@@ -436,7 +510,7 @@ def main():
     fig.tight_layout()
     savefig(fig, "actual_vs_predicted.png")
 
-    # Feature importance (Random Forest)
+    # Feature importance bar chart (Random Forest)
     importances = pd.Series(rf_main.feature_importances_, index=feat_names)
     top = importances.sort_values(ascending=False).head(15)
     fig, ax = plt.subplots(figsize=(9, 7))
@@ -472,6 +546,7 @@ def main():
     log("\n" + "=" * 78)
     log("PHASE 7  -  PREDICTION EXPORT")
     log("=" * 78)
+    # Build a DataFrame with actual values, predictions, and absolute errors.
     preds = pd.DataFrame({
         "Actual_Delivery_Time": y_test.values,
         "LinearRegression_Prediction": np.round(y_pred_lr, 2),
@@ -499,6 +574,7 @@ def main():
     rf_pipeline = Pipeline([("preprocess", preprocessor),
                             ("model", rf_main)])
 
+    # Save every artefact individually so they can be loaded independently.
     artefacts = {
         "random_forest_model.joblib": rf_main,
         "linear_regression_model.joblib": lr,
@@ -516,6 +592,7 @@ def main():
     joblib.dump(ohe, MODEL_DIR / "onehot_encoder.joblib")
     log("   saved onehot_encoder.joblib")
 
+    # Save a JSON schema describing features, target, and best RF params.
     with open(MODEL_DIR / "feature_schema.json", "w") as f:
         json.dump({
             "numeric_features": numeric_features,
@@ -533,17 +610,17 @@ def main():
 
 def write_report(comparison, res_df, best_params, top):
     """Assemble REPORT.md from the captured log plus a results summary."""
+    # Extract rows for the two models we need to reference in the report text.
     rf = comparison[comparison.Model == "Random Forest (tuned)"].iloc[0]
     lr = comparison[comparison.Model == "Linear Regression"].iloc[0]
     rf_gap = res_df[res_df.Model == "Random Forest (tuned)"]["R2_gap"].iloc[0]
     dflt_gap = res_df[res_df.Model == "Random Forest (default)"]["R2_gap"].iloc[0]
 
+    # Build the Markdown report string using f-strings for dynamic values.
     md = f"""# Food Delivery ETA Prediction - Project Report
 
 ## 1. Objective
-Predict the delivery time (`Time_taken (min)`) of a food order from operational,
-environmental and delivery-related features, and compare a **Linear Regression**
-baseline against a **Random Forest Regressor**.
+Predict the delivery time (`Time_taken (min)`) of a food order from operational, environmental and delivery-related features, and compare a **Linear Regression** baseline against a **Random Forest Regressor**.
 
 ## 2. Data
 - **45,584 orders**, 20 raw columns; target range 10-54 min (mean 26.3).
@@ -563,24 +640,16 @@ baseline against a **Random Forest Regressor**.
 | Missing categorical values | **Mode** imputation + **one-hot** - *fit on train only* |
 
 ### Engineered features
-`distance_km`, `prep_time_min`, `order_hour`, `pickup_hour`, `order_day_of_week`,
-`is_weekend`, `is_peak_hour`, `time_of_day` (Rush-Hour category).
+`distance_km`, `prep_time_min`, `order_hour`, `pickup_hour`, `order_day_of_week`, `is_weekend`, `is_peak_hour`, `time_of_day` (Rush-Hour category).
 
 ## 4. Avoiding data leakage ("no pre-feeding")
-Only **row-wise** transforms (distance, time parsing, calendar flags) run before
-the split. Every transform that *learns* from the data - mean/mode imputation,
-one-hot vocabulary, `StandardScaler` - is wrapped in a scikit-learn
-`ColumnTransformer`/`Pipeline` and **fitted on the training split only**, then
-applied to the test split. Test-set statistics therefore never influence
-training. `StandardScaler` is applied to the Linear Regression model only; the
-Random Forest uses the raw (unscaled) feature values.
+Only **row-wise** transforms (distance, time parsing, calendar flags) run before the split. Every transform that *learns* from the data - mean/mode imputation,
+one-hot vocabulary, `StandardScaler` - is wrapped in a scikit-learn `ColumnTransformer`/`Pipeline` and **fitted on the training split only**, then
+applied to the test split. Test-set statistics therefore never influence training. `StandardScaler` is applied to the Linear Regression model only; the Random Forest uses the raw (unscaled) feature values.
 
 ## 5. Avoiding overfitting
-- The Random Forest is **regularised** (limited `max_depth`, `min_samples_leaf`,
-  `min_samples_split`, `max_features`) and tuned with `RandomizedSearchCV` (3-fold CV).
-- We report **train vs test** metrics for every model. The unregularised default
-  RF has a train/test R^2 gap of **{dflt_gap:.3f}**; the tuned RF shrinks it to
-  **{rf_gap:.3f}** while keeping (or improving) test accuracy.
+- The Random Forest is **regularised** (limited `max_depth`, `min_samples_leaf`, `min_samples_split`, `max_features`) and tuned with `RandomizedSearchCV` (3-fold CV).
+- We report **train vs test** metrics for every model. The unregularised default RF has a train/test R^2 gap of **{dflt_gap:.3f}**; the tuned RF shrinks it to **{rf_gap:.3f}** while keeping (or improving) test accuracy.
 - Final generalisation is confirmed with **5-fold cross-validation**.
 - Tuned RF hyper-parameters: `{best_params}`
 
@@ -590,10 +659,7 @@ Random Forest uses the raw (unscaled) feature values.
 | Linear Regression | {lr.MAE:.3f} | {lr.RMSE:.3f} | {lr.R2:.3f} |
 | Random Forest (tuned) | {rf.MAE:.3f} | {rf.RMSE:.3f} | {rf.R2:.3f} |
 
-**Random Forest wins**: it captures the non-linear interactions between traffic,
-distance, weather and rider factors that a single linear equation cannot. It cuts
-the mean absolute error from ~{lr.MAE:.1f} min to ~{rf.MAE:.1f} min and lifts R^2
-from {lr.R2:.2f} to {rf.R2:.2f}.
+**Random Forest wins**: it captures the non-linear interactions between traffic, distance, weather and rider factors that a single linear equation cannot. It cuts the mean absolute error from ~{lr.MAE:.1f} min to ~{rf.MAE:.1f} min and lifts R^2 from {lr.R2:.2f} to {rf.R2:.2f}.
 
 ### Most influential features (Random Forest)
 {chr(10).join(f'- {f} ({v:.3f})' for f, v in top.head(8).items())}
@@ -606,18 +672,13 @@ from {lr.R2:.2f} to {rf.R2:.2f}.
 - `models/` - serialised RF & LR, pipelines, preprocessor, encoder, scaler, schema
 
 ## 8. Conclusion
-A leakage-free pipeline with a regularised, cross-validated Random Forest predicts
-food-delivery ETA to within ~{rf.MAE:.1f} minutes on unseen orders, clearly
-beating the linear baseline while showing a small, controlled train/test gap
-(no overfitting). Traffic density, distance and rider rating are the dominant
-drivers of delivery time.
-"""
+A leakage-free pipeline with a regularised, cross-validated Random Forest predicts food-delivery ETA to within ~{rf.MAE:.1f} minutes on unseen orders, clearly beating the linear baseline while showing a small, controlled train/test gap (no overfitting). Traffic density, distance and rider rating are the dominant drivers of delivery time. """
+    # Write the Markdown report to the project root.
     (BASE_DIR / "REPORT.md").write_text(md, encoding="utf-8")
 
-    # Also dump the full run log for reference
+    # Also dump the full run log for reference.
     (OUT_DIR / "run_log.txt").write_text("\n".join(REPORT), encoding="utf-8")
     print(f"   [report] REPORT.md")
-
 
 if __name__ == "__main__":
     main()
