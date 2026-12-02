@@ -8,7 +8,7 @@ import numpy as np
 import pandas as pd
 
 import matplotlib
-matplotlib.use("Agg")  # headless: save figures to disk, no display needed
+matplotlib.use("Agg")  # headless: save figures to disk, no display required then
 import matplotlib.pyplot as plt
 import seaborn as sns
 
@@ -32,8 +32,7 @@ sns.set_theme(style="whitegrid")
 
 # PATH SETUP
 # Define the base directory as the folder where this script lives.
-# If a command-line argument is provided, use it as the dataset path;
-# otherwise fall back to the hardcoded default dataset on the Desktop.
+# If a command-line argument is provided, use it as the dataset path; otherwise fall back to the hardcoded default dataset on the Desktop.
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_DATA = r"/Users/deepanshiruhil/Desktop/Zomato_ETA/Zomato Dataset.csv"
 DATA_PATH = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(DEFAULT_DATA)
