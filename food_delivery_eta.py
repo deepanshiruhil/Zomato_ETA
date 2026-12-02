@@ -91,9 +91,9 @@ def time_of_day_bucket(hour):
         return "Evening"
     return "Night"
 
-# =========================================================================
+# ================================================================
 # PHASE 1  -  DATA LOADING & EXPLORATION
-# =========================================================================
+# ================================================================
 def phase1_load_and_explore():
     """Load the raw CSV, print basic stats, and generate initial EDA plots."""
     log("=" * 78)
